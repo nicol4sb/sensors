@@ -2,6 +2,10 @@
 
 
 
+import gzip
+import hashlib
+from pathlib import Path
+
 import asyncio
 
 import csv
@@ -22,7 +26,7 @@ from datetime import datetime, timedelta
 
 from bleak import BleakScanner
 
-from flask import Flask, jsonify, render_template_string, request
+from flask import Response, url_for, Flask, jsonify, render_template_string, request
 
 
 
@@ -1120,12 +1124,8 @@ PAGE = r"""
 
 <title>VMC Monitor</title>
 
-<script
-
-    src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js">
-
-</script>
-
+<link rel="manifest" href="{{ url_for('static', filename='manifest.webmanifest') }}">
+<link rel="apple-touch-icon" href="{{ url_for('static', filename='icon-192.png') }}">
 <link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}">
 
 </head>
@@ -1179,8 +1179,10 @@ PAGE = r"""
         class="sensor-grid">
 
     </div>
+    <div id="sensor-loading" class="loading-note" role="status" hidden>Loading readings…</div>
 
     <div class="charts">
+        <div id="history-loading" class="loading-note" role="status" hidden>Loading chart data…</div>
 
         <div class="chart-card">
 
@@ -1274,6 +1276,7 @@ PAGE = r"""
 </dialog>
 <script src="{{ url_for('static', filename='charts.js') }}" defer></script>
 <script src="{{ url_for('static', filename='dashboard.js') }}" defer></script>
+<script src="{{ url_for('static', filename='chart-4.4.7.js') }}" defer></script>
 
 </body>
 
@@ -1290,6 +1293,52 @@ PAGE = r"""
 
 # ============================================================
 
+
+
+# Fingerprint the shell so updates invalidate browser and service-worker caches.
+ASSETS = ("dashboard.css", "charts.js", "dashboard.js", "chart-4.4.7.js",
+          "manifest.webmanifest", "icon-192.png", "icon-512.png")
+asset_bytes = {name: (Path(app.static_folder) / name).read_bytes() for name in ASSETS}
+asset_versions = {name: hashlib.sha256(data).hexdigest()[:16] for name, data in asset_bytes.items()}
+compressed = {name: gzip.compress(data, mtime=0) for name, data in asset_bytes.items()
+              if name.endswith((".css", ".js"))}
+worker_source = Path(__file__).with_name("sw.js").read_text()
+shell_version = hashlib.sha256((PAGE + worker_source + "".join(asset_versions.values())).encode()).hexdigest()[:16]
+
+
+@app.url_defaults
+def version_assets(endpoint, values):
+    if endpoint == "static" and values.get("filename") in asset_versions:
+        values.setdefault("v", asset_versions[values["filename"]])
+
+
+@app.after_request
+def cache_assets(response):
+    if request.endpoint != "static":
+        return response
+    name = request.view_args.get("filename")
+    if name not in asset_versions or response.status_code not in (200, 304):
+        return response
+    if name in compressed:
+        if request.accept_encodings["gzip"] and response.status_code == 200:
+            response.close()
+            response = Response(compressed[name], content_type=response.content_type)
+            response.headers["Content-Encoding"] = "gzip"
+            response.set_etag(asset_versions[name] + "-gzip")
+            response.make_conditional(request)
+        response.vary.add("Accept-Encoding")
+    if request.args.get("v") == asset_versions[name]:
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    return response
+
+
+@app.get("/sw.js")
+def service_worker():
+    urls = ["/"] + [url_for("static", filename=name) for name in ASSETS]
+    # The manifest also resolves its relative icon URLs without a version query.
+    urls += ["/static/icon-192.png", "/static/icon-512.png"]
+    script = worker_source.replace("__VERSION__", shell_version).replace("__URLS__", json.dumps(urls))
+    return Response(script, mimetype="text/javascript", headers={"Cache-Control": "no-cache"})
 
 
 @app.route("/")

@@ -627,6 +627,27 @@ body {
   flex: 1 1 auto;
   min-height: 0;
 }
+.charts {
+  position: relative;
+}
+.loading-note {
+  position: absolute;
+  z-index: 2;
+  inset-inline-end: 12px;
+  padding: 4px 8px;
+  border: 1px solid #334155;
+  border-radius: 6px;
+  background: #141e2d;
+  color: #eaf0f7;
+  font-size: 11px;
+  pointer-events: none;
+}
+#history-loading {
+  inset-block-end: 8px;
+}
+#sensor-loading {
+  inset-block-start: 8px;
+}
 /* ==========================================================
    Footer
    ========================================================== */

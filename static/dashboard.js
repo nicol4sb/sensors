@@ -262,12 +262,14 @@ function updateLastSeenLabels() {
 }
 
 async function updateSensors() {
+  const stopLoading = liveSensors.size === 0 ? showLoadingAfterDelay("sensor-loading") : null;
   try {
     const response = await fetch("/api/sensors", { cache: "no-store" });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const sensors = Object.values(await response.json()).sort(
       (a, b) => a.sensor_id - b.sensor_id,
     );
+    stopLoading?.();
     liveSensors = new Map(
       sensors.map((sensor) => [String(sensor.sensor_id), sensor]),
     );
@@ -298,6 +300,8 @@ async function updateSensors() {
       : "BLE scanner restarting";
   } catch (error) {
     document.getElementById("status").textContent = "Server connection error";
+  } finally {
+    stopLoading?.();
   }
 }
 
@@ -336,3 +340,9 @@ updateHistory();
 setInterval(updateSensors, 10000);
 setInterval(updateLastSeenLabels, 1000);
 setInterval(updateHistory, 60000);
+
+if (window.isSecureContext && "serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("/sw.js").catch(error => console.warn("Offline cache unavailable", error));
+  });
+}

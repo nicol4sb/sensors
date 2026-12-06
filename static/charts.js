@@ -3,7 +3,17 @@ let temperatureChart = null;
 let humidityChart = null;
 let historyRequest = null;
 let historyBuffer = null;
+let renderedRange = null;
 const zoomWindows = [];
+
+function showLoadingAfterDelay(id) {
+  const note = document.getElementById(id);
+  const timer = setTimeout(() => { note.hidden = false; }, 250);
+  return () => {
+    clearTimeout(timer);
+    note.hidden = true;
+  };
+}
 // ============================================================
 // Graph time formatting
 // ============================================================
@@ -769,6 +779,7 @@ async function updateHistory() {
   const zoom = zoomWindows.at(-1);
   let query = `hours=${encodeURIComponent(range)}`;
   let buffer;
+  let alreadyVisible = !zoom && temperatureChart && renderedRange === range;
   if (zoom) {
     const width = zoom.end - zoom.start;
     const padding = Math.floor(width / 2);
@@ -778,6 +789,7 @@ async function updateHistory() {
     const cached = historyBuffer;
     if (cached && cached.width === width && now - cached.loaded < 60000 &&
         cached.start <= zoom.start && cached.end >= zoom.end) {
+      alreadyVisible = true;
       // The plotted datasets already include the margins. Only move the axes.
       for (const plot of [temperatureChart, humidityChart]) {
         if (plot.scales.x.min === zoom.start && plot.scales.x.max === zoom.end) continue;
@@ -800,6 +812,8 @@ async function updateHistory() {
   historyRequest?.controller.abort();
   const controller = new AbortController();
   historyRequest = { query, controller };
+  const stopLoading = alreadyVisible ? null : showLoadingAfterDelay("history-loading");
+  if (stopLoading) controller.signal.addEventListener("abort", stopLoading, { once: true });
   try {
     const response = await fetch(`/api/chart-history?${query}`, {
       cache: "no-store",
@@ -807,17 +821,25 @@ async function updateHistory() {
     });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const history = await response.json();
+    // Live tiles and the history request can start before the chart library executes.
+    if (!window.Chart && document.readyState !== "complete") {
+      await new Promise(resolve => window.addEventListener("load", resolve, { once: true }));
+    }
     if (controller.signal.aborted || historyHours !== range) return;
     if (!zoom) updateHistoryControls(history.spanHours);
     // A saved preset may exceed the coverage of a replaced archive.
     if (historyHours !== range) return updateHistory();
     renderHistory(history);
+    renderedRange = zoom ? null : range;
     historyBuffer = buffer ? { ...buffer, loaded: Date.now() } : null;
     updateWindowLabel(zoom);
   } catch (error) {
     if (!controller.signal.aborted) console.error("History update failed:", error);
   } finally {
-    if (historyRequest?.controller === controller) historyRequest = null;
+    if (historyRequest?.controller === controller) {
+      stopLoading?.();
+      historyRequest = null;
+    }
   }
 }
 function updateWindowLabel(zoom) {
