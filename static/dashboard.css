@@ -646,7 +646,7 @@ body {
   inset-block-end: 8px;
 }
 #sensor-loading {
-  inset-block-start: 8px;
+  inset-block-start: 42px;
 }
 /* ==========================================================
    Footer
@@ -676,6 +676,7 @@ body {
   overflow: hidden;
 }
 .dashboard {
+  position: relative;
   max-width: none;
   height: 100vh;
   height: 100dvh;

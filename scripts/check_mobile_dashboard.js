@@ -53,6 +53,7 @@ const history = Object.fromEntries(
 );
 let fixtureSensors = sensors;
 let failRequests = false;
+let delayData = false;
 const historyRequests = [];
 
 const server = http.createServer((request, response) => {
@@ -80,7 +81,9 @@ const server = http.createServer((request, response) => {
         periodSeconds: 0, spanHours: 24,
       };
     }
-    response.end(JSON.stringify(data));
+    if (delayData && request.url !== "/api/status") {
+      setTimeout(() => response.end(JSON.stringify(data)), 1200);
+    } else response.end(JSON.stringify(data));
   } else if (request.url.startsWith("/static/")) {
     const filename = path.basename(request.url);
     response.setHeader(
@@ -121,15 +124,19 @@ async function check() {
       isMobile: true,
       hasTouch: true,
     });
+    delayData = true;
     await page.goto(`http://127.0.0.1:${server.address().port}`, {
-      waitUntil: "networkidle0",
+      waitUntil: "domcontentloaded",
     });
+    await page.waitForFunction(() => [...document.querySelectorAll(".loading-note")].every(note => !note.hidden));
+    delayData = false;
     await page.waitForFunction(
       () =>
         document.querySelectorAll(".sensor-card").length === 4 &&
         Chart.getChart("temperature-chart") &&
         Chart.getChart("humidity-chart"),
     );
+    assert(await page.$$eval(".loading-note", notes => notes.every(note => note.hidden)));
 
     for (const [width, height, compact] of [
       [320, 568, true],
@@ -338,6 +345,14 @@ async function check() {
         range,
       );
     }
+
+    delayData = true;
+    await page.click('.history-controls [data-hours="1"]');
+    await page.waitForFunction(() => !document.getElementById("history-loading").hidden);
+    assert.equal(await page.evaluate(() => temperatureChart.data.datasets[0].data.length), 145);
+    delayData = false;
+    await page.click('.history-controls [data-hours="all"]');
+    await page.waitForFunction(() => !historyRequest && document.getElementById("history-loading").hidden);
 
     const week = 7 * 86400000;
     for (const width of [week / 2, week / 4, week / 8]) {
