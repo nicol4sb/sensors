@@ -1123,6 +1123,16 @@ PAGE = r"""
     content="#090d14">
 
 <title>VMC Monitor</title>
+<style>
+html,body{margin:0;min-height:100%;background:#090d14;color:#f3f6fa;font-family:system-ui,-apple-system,sans-serif}
+#launch-shell{position:fixed;inset:0;z-index:20;display:grid;place-content:center;justify-items:center;gap:16px;background:radial-gradient(circle at top,#111a28 0,#090d14 48%,#070a10 100%)}
+#launch-shell[hidden]{display:none}
+#launch-shell-mark{font-size:20px;font-weight:700;letter-spacing:.04em}
+#launch-shell-track{width:112px;height:2px;overflow:hidden;background:#202b3a}
+#launch-shell-track::after{content:"";display:block;width:40%;height:100%;background:#69a7ff;animation:launch-progress 1.1s ease-in-out infinite alternate}
+@keyframes launch-progress{from{transform:translateX(-100%)}to{transform:translateX(250%)}}
+@media(prefers-reduced-motion:reduce){#launch-shell-track::after{animation:none;width:100%}}
+</style>
 
 <link rel="manifest" href="{{ url_for('static', filename='manifest.webmanifest') }}">
 <link rel="apple-touch-icon" href="{{ url_for('static', filename='icon-192.png') }}">
@@ -1131,6 +1141,11 @@ PAGE = r"""
 </head>
 
 <body>
+
+<div id="launch-shell" role="status" aria-label="Loading VMC Monitor">
+  <div id="launch-shell-mark">VMC Monitor</div>
+  <div id="launch-shell-track"></div>
+</div>
 
 <div class="dashboard">
 

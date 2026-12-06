@@ -34,6 +34,10 @@ function saveLaunchData(name, value) {
   }
 }
 
+function hideLaunchShell() {
+  document.getElementById("launch-shell").hidden = true;
+}
+
 function readHistoryRange() {
   try {
     const saved = window.localStorage.getItem(HISTORY_RANGE_STORAGE_KEY);
@@ -288,6 +292,7 @@ function updateLastSeenLabels() {
 }
 
 function renderSensors(sensors) {
+  hideLaunchShell();
   liveSensors = new Map(
     sensors.map((sensor) => [String(sensor.sensor_id), sensor]),
   );
@@ -384,6 +389,7 @@ if (savedHistory?.range === historyHours && Array.isArray(savedHistory.history?.
     if (!availableHistoryRanges(savedHistory.history.spanHours).some(range => range.hours === historyHours)) return;
     updateHistoryControls(savedHistory.history.spanHours);
     renderHistory(savedHistory.history, savedHistory.time);
+    hideLaunchShell();
   });
 }
 
