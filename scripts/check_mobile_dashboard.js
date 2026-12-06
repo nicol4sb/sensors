@@ -536,6 +536,20 @@ async function check() {
         path: path.join(process.env.SCREENSHOT_DIR, "desktop-dashboard.png"),
       });
     }
+    await page.evaluateOnNewDocument(() => {
+      Object.defineProperty(navigator, "standalone", { value: true });
+    });
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.waitForFunction(() => localStorage.getItem("vmc.launch.v1.sensors") &&
+      localStorage.getItem("vmc.launch.v1.history"));
+    delayData = true;
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.waitForFunction(() => document.querySelectorAll(".sensor-card").length === 4 &&
+      document.getElementById("status").textContent.startsWith("Saved readings") &&
+      [...document.querySelectorAll(".chart-unit")].every(unit => unit.textContent.includes("Saved chart")));
+    delayData = false;
+    await page.waitForFunction(() => document.getElementById("status").textContent === "BLE scanner active" &&
+      [...document.querySelectorAll(".chart-unit")].every(unit => !unit.textContent.includes("Saved chart")));
     assert.deepEqual(errors, [], "No browser errors");
     console.log(
       "PASS: progressive cards across 12 screen sizes, full-or-hidden names, visible charts, all sensor details, live updates, keyboard/Escape/backdrop, saved ranges, empty and error states.",

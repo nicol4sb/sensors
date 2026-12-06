@@ -343,8 +343,7 @@ function intermediateValueTicks(scale) {
   // Chart.js also uses this limit when drawing grid lines and tick marks.
   scale.options.ticks.maxTicksLimit = ticks.length;
 }
-function chartOptions(type, datasets) {
-  const now = Date.now();
+function chartOptions(type, datasets, now = Date.now()) {
   let first = Infinity;
   let last = -Infinity;
   for (const dataset of datasets) {
@@ -655,13 +654,13 @@ const chartDateHeading = {
     if (label.textContent !== text) label.textContent = text;
   },
 };
-function createChart(canvasId, type, datasets) {
+function createChart(canvasId, type, datasets, savedAt) {
   const chart = new Chart(document.getElementById(canvasId), {
     type: "line",
     data: {
       datasets: datasets,
     },
-    options: chartOptions(type, datasets),
+    options: chartOptions(type, datasets, savedAt),
     plugins: [desktopInspectorPlugin, chartDateHeading],
   });
   chart.$measurementType = type;
@@ -741,14 +740,15 @@ function historyResolutionLabel(seconds) {
   if (seconds === 86400) return "Daily averages";
   return `${seconds / 86400}-day averages`;
 }
-function renderHistory({ sensors, periodSeconds }) {
+function renderHistory({ sensors, periodSeconds }, savedAt) {
   for (const unit of document.querySelectorAll(".chart-unit")) {
     if (!unit.dataset.unit) unit.dataset.unit = unit.textContent.trim();
-    unit.textContent = `${unit.dataset.unit} · ${historyResolutionLabel(periodSeconds)}`;
+    const resolution = savedAt ? "Saved chart" : historyResolutionLabel(periodSeconds);
+    unit.textContent = `${unit.dataset.unit} · ${resolution}`;
   }
   function updateChart(chart, canvasId, type) {
     const datasets = sensors.map((sensor) => makeDataset(sensor, type));
-    if (!chart) return createChart(canvasId, type, datasets);
+    if (!chart) return createChart(canvasId, type, datasets, savedAt);
     const visibility = new Map(
       chart.data.datasets.map((dataset, index) => [
         dataset.label,
@@ -756,7 +756,7 @@ function renderHistory({ sensors, periodSeconds }) {
       ]),
     );
     chart.data.datasets = datasets;
-    chart.options = chartOptions(type, datasets);
+    chart.options = chartOptions(type, datasets, savedAt);
     datasets.forEach((dataset, index) => {
       if (visibility.has(dataset.label)) {
         chart.setDatasetVisibility(index, visibility.get(dataset.label));
@@ -821,15 +821,13 @@ async function updateHistory() {
     });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const history = await response.json();
-    // Live tiles and the history request can start before the chart library executes.
-    if (!window.Chart && document.readyState !== "complete") {
-      await new Promise(resolve => window.addEventListener("load", resolve, { once: true }));
-    }
+    await chartLibraryReady;
     if (controller.signal.aborted || historyHours !== range) return;
     if (!zoom) updateHistoryControls(history.spanHours);
     // A saved preset may exceed the coverage of a replaced archive.
     if (historyHours !== range) return updateHistory();
     renderHistory(history);
+    if (!zoom) saveLaunchData("history", { range, history, time: Date.now() });
     renderedRange = zoom ? null : range;
     historyBuffer = buffer ? { ...buffer, loaded: Date.now() } : null;
     updateWindowLabel(zoom);

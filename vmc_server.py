@@ -1276,7 +1276,7 @@ PAGE = r"""
 </dialog>
 <script src="{{ url_for('static', filename='charts.js') }}" defer></script>
 <script src="{{ url_for('static', filename='dashboard.js') }}" defer></script>
-<script src="{{ url_for('static', filename='chart-4.4.7.js') }}" defer></script>
+<script id="chart-library" src="{{ url_for('static', filename='chart-4.4.7.js') }}" defer></script>
 
 </body>
 

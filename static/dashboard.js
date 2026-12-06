@@ -8,6 +8,32 @@ let selectedSensorId = null;
 const sensorGrid = document.getElementById("sensor-grid");
 const sensorDialog = document.getElementById("sensor-details");
 
+const standalone = window.matchMedia("(display-mode: standalone)").matches ||
+  navigator.standalone === true;
+const chartLibraryReady = window.Chart ? Promise.resolve() : new Promise(resolve => {
+  const script = document.getElementById("chart-library");
+  script.addEventListener("load", resolve, { once: true });
+  script.addEventListener("error", resolve, { once: true });
+});
+
+function readLaunchData(name) {
+  if (!standalone) return null;
+  try {
+    return JSON.parse(localStorage.getItem(`vmc.launch.v1.${name}`));
+  } catch {
+    return null;
+  }
+}
+
+function saveLaunchData(name, value) {
+  if (!standalone) return;
+  try {
+    localStorage.setItem(`vmc.launch.v1.${name}`, JSON.stringify(value));
+  } catch {
+    // Storage can be unavailable or full.
+  }
+}
+
 function readHistoryRange() {
   try {
     const saved = window.localStorage.getItem(HISTORY_RANGE_STORAGE_KEY);
@@ -261,6 +287,28 @@ function updateLastSeenLabels() {
   });
 }
 
+function renderSensors(sensors) {
+  liveSensors = new Map(
+    sensors.map((sensor) => [String(sensor.sensor_id), sensor]),
+  );
+  const focusedId = document.activeElement?.dataset.sensorId;
+  sensorGrid.style.setProperty(
+    "--sensor-columns",
+    Math.max(1, Math.min(4, sensors.length)),
+  );
+  sensorGrid.innerHTML = sensors.length
+    ? sensors.map(sensorCard).join("")
+    : '<p class="sensor-grid-empty">Waiting for sensor readings…</p>';
+  updateSensorNameVisibility();
+  if (sensorDialog.open) renderSensorDetails();
+  else if (focusedId) {
+    [...sensorGrid.querySelectorAll("[data-sensor-id]")]
+      .find((tile) => tile.dataset.sensorId === focusedId)
+      ?.focus({ preventScroll: true });
+  }
+}
+
+let showingSavedReadings = false;
 async function updateSensors() {
   const stopLoading = liveSensors.size === 0 ? showLoadingAfterDelay("sensor-loading") : null;
   try {
@@ -270,24 +318,9 @@ async function updateSensors() {
       (a, b) => a.sensor_id - b.sensor_id,
     );
     stopLoading?.();
-    liveSensors = new Map(
-      sensors.map((sensor) => [String(sensor.sensor_id), sensor]),
-    );
-    const focusedId = document.activeElement?.dataset.sensorId;
-    sensorGrid.style.setProperty(
-      "--sensor-columns",
-      Math.max(1, Math.min(4, sensors.length)),
-    );
-    sensorGrid.innerHTML = sensors.length
-      ? sensors.map(sensorCard).join("")
-      : '<p class="sensor-grid-empty">Waiting for sensor readings…</p>';
-    updateSensorNameVisibility();
-    if (sensorDialog.open) renderSensorDetails();
-    else if (focusedId) {
-      [...sensorGrid.querySelectorAll("[data-sensor-id]")]
-        .find((tile) => tile.dataset.sensorId === focusedId)
-        ?.focus({ preventScroll: true });
-    }
+    renderSensors(sensors);
+    saveLaunchData("sensors", sensors);
+    showingSavedReadings = false;
 
     const statusResponse = await fetch("/api/status", { cache: "no-store" });
     const scannerStatus = statusResponse.ok
@@ -299,7 +332,9 @@ async function updateSensors() {
         : "BLE scanner active - waiting for advertisements"
       : "BLE scanner restarting";
   } catch (error) {
-    document.getElementById("status").textContent = "Server connection error";
+    document.getElementById("status").textContent = showingSavedReadings
+      ? "Saved readings · Server unavailable"
+      : "Server connection error";
   } finally {
     stopLoading?.();
   }
@@ -334,6 +369,23 @@ document.getElementById("zoom-back").addEventListener("click", () => {
   zoomWindows.pop();
   updateHistory();
 });
+
+const savedSensors = readLaunchData("sensors");
+if (Array.isArray(savedSensors) && savedSensors.length) {
+  renderSensors(savedSensors);
+  showingSavedReadings = true;
+  document.getElementById("status").textContent = "Saved readings · Connecting…";
+}
+const savedHistory = readLaunchData("history");
+if (savedHistory?.range === historyHours && Array.isArray(savedHistory.history?.sensors) &&
+    Number.isFinite(savedHistory.time)) {
+  chartLibraryReady.then(() => {
+    if (!window.Chart || temperatureChart || historyHours !== savedHistory.range) return;
+    if (!availableHistoryRanges(savedHistory.history.spanHours).some(range => range.hours === historyHours)) return;
+    updateHistoryControls(savedHistory.history.spanHours);
+    renderHistory(savedHistory.history, savedHistory.time);
+  });
+}
 
 updateSensors();
 updateHistory();
