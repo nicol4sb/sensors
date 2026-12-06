@@ -6,6 +6,7 @@ import asyncio
 
 import csv
 import json
+import math
 import tempfile
 
 import os
@@ -512,6 +513,82 @@ def read_cached_history(hours=None):
             points.sort(key=lambda point: point["timestamp_ms"])
             result[str(sensor_id)] = dict(name=sensor["name"], color=sensor["color"], points=points)
     return result
+
+
+CHART_POINT_LIMIT = 180
+CHART_PERIODS = (
+    1, 5, 10, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800,
+    21600, 43200, 86400, 172800, 604800, 1209600, 2592000, 7776000, 31536000,
+)
+
+
+def chart_samples(aggregator):
+    # Use the original sums so regrouping old averages retains their weights.
+    for point in aggregator.recent:
+        yield (int(point["timestamp_ms"]), point["temperature"], point["humidity"], 1, 0)
+    for bucket in aggregator.buckets.values():
+        yield (int(bucket["latest"]["timestamp_ms"]), bucket["temperature"],
+               bucket["humidity"], bucket["count"], bucket["period_ms"] // 1000)
+
+
+def chart_points(samples, period):
+    if not period:
+        return sorted([stamp, temperature, humidity]
+                      for stamp, temperature, humidity, _, _ in samples)
+
+    buckets = {}
+    for stamp, temperature_sum, humidity_sum, count, _ in samples:
+        key = stamp // (period * 1000)
+        bucket = buckets.setdefault(key, [stamp, 0.0, 0.0, 0])
+        bucket[0] = max(bucket[0], stamp)
+        bucket[1] += temperature_sum
+        bucket[2] += humidity_sum
+        bucket[3] += count
+    return [[stamp, round(temp / count, 2), round(humidity / count, 2)]
+            for stamp, temp, humidity, count in sorted(buckets.values())]
+
+
+def read_chart_history(hours):
+    now = datetime.now().astimezone()
+    end = int(now.timestamp() * 1000)
+    cutoff = -math.inf if hours is None else end - hours * 3600000
+    earliest, latest = math.inf, -math.inf
+    visible_start, visible_end = math.inf, -math.inf
+    period = 0
+    series = []
+    with history_cache_lock:
+        for sensor_id, sensor in SENSORS.items():
+            entry = cached_sensor_history(sensor_id, sensor, now)
+            samples = []
+            for sample in chart_samples(entry["aggregator"]):
+                stamp = sample[0]
+                if stamp > end:
+                    continue
+                earliest = min(earliest, stamp)
+                latest = max(latest, stamp)
+                if stamp >= cutoff:
+                    samples.append(sample)
+                    visible_start = min(visible_start, stamp)
+                    visible_end = max(visible_end, stamp)
+                    period = max(period, sample[4])
+            if samples:
+                series.append((sensor, samples))
+
+    if period or any(len(samples) > CHART_POINT_LIMIT for _, samples in series):
+        # UTC-aligned intervals can have a partial bucket at both ends.
+        minimum = max(period, (visible_end - visible_start) / (1000 * (CHART_POINT_LIMIT - 1)))
+        period = next((p for p in CHART_PERIODS if p >= minimum), None)
+        if period is None:
+            period = math.ceil(minimum / CHART_PERIODS[-1]) * CHART_PERIODS[-1]
+
+    return {
+        "spanHours": (latest - earliest) / 3600000 if latest >= earliest else 0,
+        "periodSeconds": period,
+        "sensors": [
+            {"name": sensor["name"], "color": sensor["color"], "points": chart_points(samples, period)}
+            for sensor, samples in series
+        ],
+    }
 
 
 def read_history(hours=None, aggregate=False):
@@ -1295,6 +1372,20 @@ def api_history():
         read_history(hours, aggregate=True)
 
     )
+
+
+@app.get("/api/chart-history")
+def api_chart_history():
+    value = request.args.get("hours", "24")
+    if value == "all":
+        return jsonify(read_chart_history(None))
+    try:
+        hours = float(value)
+        if not math.isfinite(hours) or hours <= 0:
+            raise ValueError
+    except ValueError:
+        return jsonify(error="hours must be a positive number or 'all'"), 400
+    return jsonify(read_chart_history(hours))
 
 
 

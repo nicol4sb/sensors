@@ -1,7 +1,6 @@
-/* History aggregation, chart rendering, and chart interactions. */
+/* History requests, chart rendering, and chart interactions. */
 let temperatureChart = null;
 let humidityChart = null;
-let cachedHistory = null;
 let historyRequest = null;
 // ============================================================
 // Graph time formatting
@@ -70,11 +69,8 @@ function nearestPoint(points, targetX) {
 // Dataset
 // ============================================================
 function makeDataset(sensor, field) {
-  const points = sensor.points.map((point) => ({
-    x: point.timestamp_ms,
-    y: point[field],
-  }));
-  points.sort((a, b) => a.x - b.x);
+  const column = field === "temperature" ? 1 : 2;
+  const points = sensor.points.map((row) => ({ x: row[0], y: row[column] }));
   return {
     label: sensor.name,
     data: points,
@@ -503,17 +499,7 @@ const CORE_HISTORY_RANGES = [
   { hours: 24, label: "1d" },
   { hours: 168, label: "7d" },
 ];
-function availableHistoryRanges(history) {
-  let first = Infinity;
-  let last = -Infinity;
-  for (const sensor of Object.values(history)) {
-    for (const point of sensor.points) {
-      if (!Number.isFinite(point.timestamp_ms)) continue;
-      first = Math.min(first, point.timestamp_ms);
-      last = Math.max(last, point.timestamp_ms);
-    }
-  }
-  const spanHours = Math.max(0, (last - first) / 3600000);
+function availableHistoryRanges(spanHours) {
   const ranges = [...CORE_HISTORY_RANGES];
   for (const days of [30, 90]) {
     if (days * 24 <= spanHours)
@@ -531,8 +517,8 @@ function availableHistoryRanges(history) {
   ranges.push({ hours: "all", label: "All" });
   return ranges;
 }
-function updateHistoryControls(history) {
-  const ranges = availableHistoryRanges(history);
+function updateHistoryControls(spanHours) {
+  const ranges = availableHistoryRanges(spanHours);
   if (!ranges.some((range) => range.hours === historyHours))
     historyHours = "all";
   const controls = document.querySelector(".history-controls");
@@ -561,79 +547,6 @@ function updateHistoryControls(history) {
     button.setAttribute("aria-pressed", String(selected));
   }
 }
-function uniformHistory(history, rangeHours, now = Date.now()) {
-  const cutoff =
-    rangeHours === "all" ? -Infinity : now - Number(rangeHours) * 3600000;
-  const sensors = Object.values(history)
-    .map((sensor) => ({
-      ...sensor,
-      points: sensor.points.filter(
-        (point) => point.timestamp_ms >= cutoff && point.timestamp_ms <= now,
-      ),
-    }))
-    .filter((sensor) => sensor.points.length > 0);
-  let first = now;
-  let sourcePeriod = 0;
-  let largestSeries = 0;
-  for (const sensor of sensors) {
-    largestSeries = Math.max(largestSeries, sensor.points.length);
-    for (const point of sensor.points) {
-      first = Math.min(first, point.timestamp_ms);
-      sourcePeriod = Math.max(sourcePeriod, point.period_seconds || 0);
-    }
-  }
-  // Keep small raw series intact, including a newly added sensor sampling
-  // faster than ten minutes. Otherwise dozens of readings can become one dot.
-  if (sourcePeriod === 0 && largestSeries <= 800) {
-    return { sensors, periodSeconds: 0 };
-  }
-  const spanSeconds =
-    rangeHours === "all" ? (now - first) / 1000 : Number(rangeHours) * 3600;
-  // Use one common interval for every sensor and both measurements. Never
-  // pretend daily source averages have hourly detail. Cap long views near
-  // 800 points per sensor using whole multiples of existing bucket periods.
-  const minimumPeriod = Math.max(sourcePeriod, spanSeconds / 800);
-  const periods = [
-    1, 5, 10, 30, 60, 120, 300, 600, 1800, 3600, 10800, 21600, 43200, 86400,
-    259200, 604800, 1209600, 2592000, 7776000, 31536000,
-  ];
-  const periodSeconds =
-    periods.find((period) => period >= minimumPeriod) ||
-    Math.ceil(minimumPeriod / 31536000) * 31536000;
-  const intervalMs = periodSeconds * 1000;
-  const result = sensors.map((sensor) => {
-    const buckets = new Map();
-    for (const point of sensor.points) {
-      const key = Math.floor(point.timestamp_ms / intervalMs);
-      let bucket = buckets.get(key);
-      if (!bucket) {
-        bucket = { latest: point, count: 0, temperature: 0, humidity: 0 };
-        buckets.set(key, bucket);
-      }
-      // An hourly average represents more readings than a single raw
-      // sample. Weight by those counts when combining summaries.
-      const count = point.sample_count || 1;
-      bucket.temperature += point.temperature * count;
-      bucket.humidity += point.humidity * count;
-      bucket.count += count;
-      if (point.timestamp_ms > bucket.latest.timestamp_ms)
-        bucket.latest = point;
-    }
-    return {
-      ...sensor,
-      points: [...buckets.values()]
-        .map((bucket) => ({
-          ...bucket.latest,
-          temperature: bucket.temperature / bucket.count,
-          humidity: bucket.humidity / bucket.count,
-          sample_count: bucket.count,
-          period_seconds: periodSeconds,
-        }))
-        .sort((a, b) => a.timestamp_ms - b.timestamp_ms),
-    };
-  });
-  return { sensors: result, periodSeconds };
-}
 function historyResolutionLabel(seconds) {
   if (seconds === 0) return "Recorded readings";
   if (seconds < 60) return `${seconds}-second averages`;
@@ -643,9 +556,7 @@ function historyResolutionLabel(seconds) {
   if (seconds === 86400) return "Daily averages";
   return `${seconds / 86400}-day averages`;
 }
-function renderHistory(history) {
-  updateHistoryControls(history);
-  const { sensors, periodSeconds } = uniformHistory(history, historyHours);
+function renderHistory({ sensors, periodSeconds }) {
   for (const unit of document.querySelectorAll(".chart-unit")) {
     if (!unit.dataset.unit) unit.dataset.unit = unit.textContent.trim();
     unit.textContent = `${unit.dataset.unit} · ${historyResolutionLabel(periodSeconds)}`;
@@ -678,28 +589,27 @@ function renderHistory(history) {
   );
   humidityChart = updateChart(humidityChart, "humidity-chart", "humidity");
 }
-async function updateHistory(force = false) {
-  // Range switches use local data; only initial load and the timer fetch history.
-  if (force && cachedHistory !== null) {
-    renderHistory(cachedHistory);
-    return;
-  }
-  if (historyRequest) return historyRequest;
-  historyRequest = (async () => {
-    try {
-      const response = await fetch("/api/history", { cache: "no-store" });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const history = await response.json();
-      cachedHistory = history;
-      // Render the currently selected range, even if it changed during fetch.
-      renderHistory(history);
-    } catch (error) {
-      console.error("History update failed:", error);
-    }
-  })();
+async function updateHistory() {
+  const range = historyHours;
+  if (historyRequest?.range === range) return;
+  historyRequest?.controller.abort();
+  const controller = new AbortController();
+  historyRequest = { range, controller };
   try {
-    await historyRequest;
+    const response = await fetch(`/api/chart-history?hours=${encodeURIComponent(range)}`, {
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const history = await response.json();
+    if (controller.signal.aborted || historyHours !== range) return;
+    updateHistoryControls(history.spanHours);
+    // A saved preset may exceed the coverage of a replaced archive.
+    if (historyHours !== range) return updateHistory();
+    renderHistory(history);
+  } catch (error) {
+    if (!controller.signal.aborted) console.error("History update failed:", error);
   } finally {
-    historyRequest = null;
+    if (historyRequest?.controller === controller) historyRequest = null;
   }
 }

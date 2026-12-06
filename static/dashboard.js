@@ -301,7 +301,7 @@ async function updateSensors() {
   }
 }
 
-// Changing the range reuses the cached history and persists the preference.
+// Request only the selected range and remember it for the next visit.
 document
   .querySelector(".history-controls")
   .addEventListener("click", (event) => {
@@ -322,11 +322,11 @@ document
       other.classList.toggle("active", selected);
       other.setAttribute("aria-pressed", String(selected));
     }
-    updateHistory(true);
+    updateHistory();
   });
 
 updateSensors();
-updateHistory(true);
+updateHistory();
 setInterval(updateSensors, 10000);
 setInterval(updateLastSeenLabels, 1000);
 setInterval(updateHistory, 60000);

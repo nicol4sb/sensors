@@ -43,16 +43,17 @@ const history = Object.fromEntries(
     {
       name: sensor.name,
       color: sensor.color,
-      points: Array.from({ length: 145 }, (_, index) => ({
-        timestamp_ms: now - (144 - index) * 600000,
-        temperature: sensor.temperature + Math.sin(index / 12),
-        humidity: sensor.humidity + Math.sin(index / 10) * 5,
-      })),
+      points: Array.from({ length: 145 }, (_, index) => [
+        now - (144 - index) * 600000,
+        sensor.temperature + Math.sin(index / 12),
+        sensor.humidity + Math.sin(index / 10) * 5,
+      ]),
     },
   ]),
 );
 let fixtureSensors = sensors;
 let failRequests = false;
+const historyRequests = [];
 
 const server = http.createServer((request, response) => {
   if (request.url.startsWith("/api/")) {
@@ -61,12 +62,22 @@ const server = http.createServer((request, response) => {
       response.writeHead(503).end("{}");
       return;
     }
-    const data =
-      request.url === "/api/sensors"
-        ? fixtureSensors
-        : request.url === "/api/status"
-          ? { running: true }
-          : history;
+    let data;
+    if (request.url === "/api/sensors") data = fixtureSensors;
+    else if (request.url === "/api/status") data = { running: true };
+    else {
+      const url = new URL(request.url, "http://localhost");
+      if (url.pathname !== "/api/chart-history") return response.writeHead(404).end();
+      const range = url.searchParams.get("hours");
+      historyRequests.push(range);
+      const cutoff = range === "all" ? -Infinity : now - Number(range) * 3600000;
+      data = {
+        sensors: Object.values(history).map(sensor => ({
+          ...sensor, points: sensor.points.filter(row => row[0] >= cutoff),
+        })),
+        periodSeconds: 0, spanHours: 24,
+      };
+    }
     response.end(JSON.stringify(data));
   } else if (request.url.startsWith("/static/")) {
     const filename = path.basename(request.url);
@@ -86,7 +97,8 @@ async function check() {
   const browser = await puppeteer.launch({
     executablePath: process.env.CHROME_BIN || undefined,
     headless: true,
-    args: ["--no-sandbox", "--disable-dev-shm-usage"],
+    pipe: true,
+    args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
   });
   try {
     const errors = [];
@@ -302,7 +314,16 @@ async function check() {
     );
 
     for (const range of ["1", "12", "24", "168", "all"]) {
-      await page.click(`.history-controls [data-hours="${range}"]`);
+      await Promise.all([
+        page.waitForResponse(response => response.url().endsWith(`/api/chart-history?hours=${range}`)),
+        page.click(`.history-controls [data-hours="${range}"]`),
+      ]);
+      const expected = range === "1" ? 7 : range === "12" ? 73 : 145;
+      await page.waitForFunction(count =>
+        ["temperature-chart", "humidity-chart"].every(id =>
+          Chart.getChart(id).data.datasets[0].data.length === count),
+        {}, expected);
+      assert.equal(historyRequests.at(-1), range);
       assert.equal(
         await page.evaluate(() => localStorage.getItem("vmc.historyHours")),
         range,
