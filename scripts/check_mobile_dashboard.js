@@ -70,10 +70,12 @@ const server = http.createServer((request, response) => {
       if (url.pathname !== "/api/chart-history") return response.writeHead(404).end();
       const range = url.searchParams.get("hours");
       historyRequests.push(range);
-      const cutoff = range === "all" ? -Infinity : now - Number(range) * 3600000;
+      const end = range === null ? Number(url.searchParams.get("end")) : now;
+      const cutoff = range === null ? Number(url.searchParams.get("start")) :
+        range === "all" ? -Infinity : now - Number(range) * 3600000;
       data = {
         sensors: Object.values(history).map(sensor => ({
-          ...sensor, points: sensor.points.filter(row => row[0] >= cutoff),
+          ...sensor, points: sensor.points.filter(row => row[0] >= cutoff && row[0] <= end),
         })),
         periodSeconds: 0, spanHours: 24,
       };
@@ -336,6 +338,90 @@ async function check() {
         range,
       );
     }
+
+    const week = 7 * 86400000;
+    for (const width of [week / 2, week / 4, week / 8]) {
+      // The fixture's All view spans exactly one day, so start from 7d.
+      if (width === week / 2) {
+        await page.click('.history-controls [data-hours="168"]');
+        await page.waitForFunction(() => !historyRequest);
+      }
+      const point = await page.evaluate(() => {
+        const chart = Chart.getChart("temperature-chart");
+        const box = chart.canvas.getBoundingClientRect();
+        return [box.left + (chart.chartArea.left + chart.chartArea.right) / 2,
+                box.top + (chart.chartArea.top + chart.chartArea.bottom) / 2];
+      });
+      await page.mouse.click(...point, { clickCount: 2 });
+      await page.waitForFunction(ms => ["temperature-chart", "humidity-chart"].every(id => {
+        const axis = Chart.getChart(id).scales.x;
+        const heading = Chart.getChart(id).canvas.closest(".chart-card").querySelector(".chart-date");
+        return axis.max - axis.min === ms && heading.textContent === chartDates.formatRange(axis.min, axis.max);
+      }), {}, width);
+    }
+    await page.click("#zoom-back");
+    await page.waitForFunction(() => {
+      const axis = Chart.getChart("temperature-chart").scales.x;
+      return axis.max - axis.min === 7 * 86400000 / 4;
+    });
+
+    const cdp = await page.createCDPSession();
+    const gesture = async (from, to, fetchExpected = true) => {
+      const point = await page.evaluate(() => {
+        const chart = Chart.getChart("humidity-chart");
+        const {left, right, top, bottom} = chart.chartArea;
+        const box = chart.canvas.getBoundingClientRect();
+        return [box.x + (left + right) / 2, box.y + (top + bottom) / 2];
+      });
+      const touches = offsets => offsets.map((dx, id) => ({x: point[0] + dx, y: point[1], id}));
+      const before = historyRequests.length;
+      await cdp.send("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: touches(from)});
+      await cdp.send("Input.dispatchTouchEvent", {type: "touchMove", touchPoints: touches(to)});
+      assert.equal(historyRequests.length, before);
+      const received = fetchExpected && page.waitForResponse(r => r.url().includes("chart-history?start="));
+      await cdp.send("Input.dispatchTouchEvent", {type: "touchEnd", touchPoints: []});
+      await received;
+      await page.waitForFunction(() => !historyRequest);
+      assert.equal(historyRequests.length, before + Number(fetchExpected));
+      return page.evaluate(() => zoomWindows.at(-1));
+    };
+    const beforeSwipe = await page.evaluate(() => zoomWindows.at(-1));
+    const mobileScale = await page.evaluate(() => visualViewport.scale);
+    const earlier = await gesture([0], [55], false);
+    assert(earlier.start < beforeSwipe.start && earlier.end - earlier.start === week / 4);
+    const later = await gesture([0], [-55], false);
+    assert(later.start > earlier.start);
+    const atEdge = await gesture([-65], [65]);
+    assert(atEdge.start < earlier.start);
+    const closer = await gesture([-24, 24], [-55, 55]);
+    assert(closer.end - closer.start < week / 4);
+    const wider = await gesture([-55, 55], [-24, 24]);
+    assert(wider.end - wider.start > closer.end - closer.start);
+    assert.equal(await page.evaluate(() => visualViewport.scale), mobileScale);
+
+    const originalViewport = page.viewport();
+    await page.setViewport({width: 1280, height: 800});
+    await page.waitForFunction(() => window.Chart && Chart.getChart("temperature-chart") && !historyRequest);
+    const desktop = await page.evaluate(() => {
+      const chart = Chart.getChart("temperature-chart");
+      const box = chart.canvas.getBoundingClientRect();
+      const {left, right, top, bottom} = chart.chartArea;
+      return {x: box.left + (left + right) / 2, y: box.top + (top + bottom) / 2,
+        span: chart.scales.x.max - chart.scales.x.min, scale: visualViewport.scale};
+    });
+    const fetched = page.waitForResponse(r => r.url().includes("chart-history?start="));
+    await cdp.send("Input.dispatchMouseEvent", {type: "mouseWheel", modifiers: 2,
+      x: desktop.x, y: desktop.y, deltaX: 0, deltaY: -60});
+    await fetched;
+    await page.waitForFunction(() => !historyRequest);
+    const desktopResult = await page.evaluate(() => ({
+      spans: [temperatureChart, humidityChart].map(chart => chart.scales.x.max - chart.scales.x.min),
+      scale: visualViewport.scale,
+    }));
+    assert(desktopResult.spans.every(span => span < desktop.span && span === desktopResult.spans[0]));
+    assert.equal(desktopResult.scale, desktop.scale);
+    await page.setViewport(originalViewport);
+    await page.waitForFunction(() => window.Chart && Chart.getChart("temperature-chart") && !historyRequest);
 
     failRequests = true;
     await page.evaluate(() => updateSensors());

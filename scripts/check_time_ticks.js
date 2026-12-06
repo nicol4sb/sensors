@@ -7,7 +7,7 @@ const vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '..', 'static', 'charts.js'), 'utf8');
 const start = source.indexOf('function alignedTimeTicks(');
 const end = source.indexOf('// Create chart', start);
-const context = {window: {innerWidth: 1200}, historyHours: 24, isTouchDevice: () => false};
+const context = {window: {innerWidth: 1200}, historyHours: 24, zoomWindows: [], isTouchDevice: () => false};
 vm.createContext(context);
 vm.runInContext(source.slice(start, end), context);
 const hour = 3600000;

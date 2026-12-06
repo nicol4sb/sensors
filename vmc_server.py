@@ -548,10 +548,12 @@ def chart_points(samples, period):
             for stamp, temp, humidity, count in sorted(buckets.values())]
 
 
-def read_chart_history(hours):
+def read_chart_history(hours, window=None, point_limit=CHART_POINT_LIMIT):
     now = datetime.now().astimezone()
     end = int(now.timestamp() * 1000)
     cutoff = -math.inf if hours is None else end - hours * 3600000
+    if window is not None:
+        cutoff, end = window
     earliest, latest = math.inf, -math.inf
     visible_start, visible_end = math.inf, -math.inf
     period = 0
@@ -574,9 +576,9 @@ def read_chart_history(hours):
             if samples:
                 series.append((sensor, samples))
 
-    if period or any(len(samples) > CHART_POINT_LIMIT for _, samples in series):
+    if period or any(len(samples) > point_limit for _, samples in series):
         # UTC-aligned intervals can have a partial bucket at both ends.
-        minimum = max(period, (visible_end - visible_start) / (1000 * (CHART_POINT_LIMIT - 1)))
+        minimum = max(period, (visible_end - visible_start) / (1000 * (point_limit - 1)))
         period = next((p for p in CHART_PERIODS if p >= minimum), None)
         if period is None:
             period = math.ceil(minimum / CHART_PERIODS[-1]) * CHART_PERIODS[-1]
@@ -1190,6 +1192,7 @@ PAGE = r"""
 
                 </div>
 
+                <span class="chart-date"></span>
                 <div class="chart-unit">
 
                     °C
@@ -1220,6 +1223,7 @@ PAGE = r"""
 
                 </div>
 
+                <span class="chart-date"></span>
                 <div class="chart-unit">
 
                     %
@@ -1243,6 +1247,8 @@ PAGE = r"""
     </div>
 
     <div class="footer">
+        <button id="zoom-back" type="button" hidden>Back</button>
+        <span id="zoom-label" aria-live="polite">Drag to pan · Double-click or pinch to zoom</span>
 
         <span class="status-dot"></span>
 
@@ -1374,8 +1380,83 @@ def api_history():
     )
 
 
+archive_indexes = {}
+
+
+def archive_window(sensor, start, end):
+    """Index the time bounds of CSV blocks, including out-of-order readings."""
+    path = os.path.join(DATA_DIR, sensor["file"])
+    samples = []
+    with csv_lock, open(path, "rb") as source:
+        signature = file_signature(os.fstat(source.fileno()))
+        previous, blocks, offset = archive_indexes.get(path, (None, [], 0))
+        if previous != signature:
+            if not previous or previous[:2] != signature[:2] or signature[2] <= previous[2]:
+                blocks = []
+                offset = 0
+            elif blocks:
+                # Reindex the final partial block along with newly appended rows.
+                offset = blocks.pop()[0]
+            source.seek(offset)
+            if not offset:
+                source.readline()
+            while source.tell() < signature[2]:
+                begin = source.tell()
+                lines = source.readlines(65536)
+                if not lines[-1].endswith(b"\n"):
+                    source.seek(-len(lines.pop()), os.SEEK_CUR)
+                offset = source.tell()
+                if offset == begin:
+                    break
+                low, high = math.inf, -math.inf
+                for line in lines:
+                    try:
+                        stamp = int(datetime.fromisoformat(line.split(b",", 1)[0].decode()).timestamp() * 1000)
+                    except (UnicodeError, ValueError, OverflowError):
+                        continue
+                    low, high = min(low, stamp), max(high, stamp)
+                blocks.append((begin, offset, low, high))
+            archive_indexes[path] = signature, blocks, offset
+        for begin, stop, low, high in blocks:
+            if low > end or high < start:
+                continue
+            source.seek(begin)
+            for line in source.read(stop - begin).splitlines():
+                try:
+                    # Most rows in boundary blocks lie outside a narrow window.
+                    stamp = int(datetime.fromisoformat(line.split(b",", 1)[0].decode()).timestamp() * 1000)
+                    if not start <= stamp <= end:
+                        continue
+                    row = next(csv.DictReader([line.decode()], fieldnames=CSV_HEADER))
+                    point = history_point(row)
+                    samples.append((stamp, point["temperature"], point["humidity"], 1, 0))
+                except (ValueError, TypeError, UnicodeError, csv.Error, StopIteration, OverflowError):
+                    continue
+    return samples
+
+
 @app.get("/api/chart-history")
 def api_chart_history():
+    if "start" in request.args or "end" in request.args:
+        try:
+            start = int(request.args["start"])
+            end = int(request.args["end"])
+            span = end - start
+            visible = int(request.args.get("visible", span))
+            if not 0 < visible <= span <= 2 * visible:
+                raise ValueError
+        except (KeyError, ValueError):
+            return jsonify(error="Specify an increasing time window in milliseconds"), 400
+        limit = 1 + ((CHART_POINT_LIMIT - 1) * span // visible)
+        if visible > 7 * 86400000:
+            return jsonify(read_chart_history(None, (start, end), limit))
+        series = [(s, archive_window(s, start, end)) for s in SENSORS.values()]
+        period = 0
+        if any(len(rows) > limit for _, rows in series):
+            period = next(p for p in CHART_PERIODS if p * 1000 * (limit - 1) >= span)
+        return jsonify(periodSeconds=period, sensors=[
+            dict(name=s["name"], color=s["color"], points=chart_points(rows, period))
+            for s, rows in series if rows])
     value = request.args.get("hours", "24")
     if value == "all":
         return jsonify(read_chart_history(None))

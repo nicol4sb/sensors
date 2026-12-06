@@ -307,6 +307,7 @@ document
   .addEventListener("click", (event) => {
     const button = event.target.closest("button[data-hours]");
     if (!button) return;
+    zoomWindows.length = 0;
     historyHours =
       button.dataset.hours === "all" ? "all" : Number(button.dataset.hours);
     try {
@@ -324,6 +325,11 @@ document
     }
     updateHistory();
   });
+
+document.getElementById("zoom-back").addEventListener("click", () => {
+  zoomWindows.pop();
+  updateHistory();
+});
 
 updateSensors();
 updateHistory();

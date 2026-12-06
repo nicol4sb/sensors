@@ -2,24 +2,27 @@
 let temperatureChart = null;
 let humidityChart = null;
 let historyRequest = null;
+let historyBuffer = null;
+const zoomWindows = [];
 // ============================================================
 // Graph time formatting
 // ============================================================
-function formatGraphTime(milliseconds) {
+function formatGraphTime(milliseconds, span) {
   const date = new Date(milliseconds);
-  if (historyHours !== "all" && Number(historyHours) <= 24) {
+  const hours = span / 3600000;
+  if (hours <= 24) {
     return date.toLocaleTimeString([], {
       hour: "2-digit",
       minute: "2-digit",
     });
   }
-  if (historyHours === 168) {
+  if (hours <= 168) {
     return date.toLocaleString([], {
       weekday: "short",
       hour: "2-digit",
     });
   }
-  const longRange = historyHours === "all" || Number(historyHours) >= 8760;
+  const longRange = hours >= 8760;
   return date.toLocaleDateString(
     [],
     longRange
@@ -396,8 +399,8 @@ function chartOptions(type, datasets) {
     scales: {
       x: {
         type: "linear",
-        min: axisStart,
-        max: axisEnd,
+        min: zoomWindows.at(-1)?.start ?? axisStart,
+        max: zoomWindows.at(-1)?.end ?? axisEnd,
         afterBuildTicks: alignedTimeTicks,
         border: {
           color: "#2a3545",
@@ -427,7 +430,7 @@ function chartOptions(type, datasets) {
           },
           callback: function (value, index, ticks) {
             if (!ticks[index].major) return "";
-            return formatGraphTime(value);
+            return formatGraphTime(value, this.max - this.min);
           },
         },
       },
@@ -471,6 +474,177 @@ function chartOptions(type, datasets) {
 // ============================================================
 // Create chart
 // ============================================================
+function installHistoryGestures(chart) {
+  const canvas = chart.canvas;
+  const fingers = new Map();
+  let base, initial, preview, lastTap;
+  let moved = false;
+  let pinched = false;
+
+  function metrics() {
+    const [a, b = a] = fingers.values();
+    return { x: (a.x + b.x) / 2, distance: Math.hypot(b.x - a.x, b.y - a.y) };
+  }
+  function bounds() {
+    const axis = chart.scales.x;
+    return zoomWindows.at(-1) ?? { start: axis.min, end: axis.max };
+  }
+  function fraction(x) {
+    const box = canvas.getBoundingClientRect();
+    const area = chart.chartArea;
+    return ((x - box.left) * chart.width / box.width - area.left) / area.width;
+  }
+  function windowAt(view, from, to, width) {
+    width = Math.round(Math.max(60000, Math.min(width, 100 * 365 * 86400000)));
+    const anchor = view.start + fraction(from) * (view.end - view.start);
+    const end = Math.min(Date.now(), Math.round(anchor + (1 - fraction(to)) * width));
+    return { start: end - width, end };
+  }
+  function show(view) {
+    for (const plot of [temperatureChart, humidityChart]) {
+      if (!plot) continue;
+      plot.options.scales.x.min = view.start;
+      plot.options.scales.x.max = view.end;
+      plot.update("none");
+    }
+  }
+  let frame;
+  function schedulePreview() {
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      show(preview);
+    });
+  }
+  function commit(view) {
+    cancelAnimationFrame(frame);
+    frame = 0;
+    zoomWindows.push(view);
+    show(view);
+    updateHistory();
+  }
+  function stepZoom(x) {
+    const view = bounds();
+    const width = view.end - view.start;
+    if (width > 60000) commit(windowAt(view, x, x, width / 2));
+  }
+  function inside(event) {
+    const box = canvas.getBoundingClientRect();
+    const y = (event.clientY - box.top) * chart.height / box.height;
+    return fraction(event.clientX) >= 0 && fraction(event.clientX) <= 1 &&
+      y >= chart.chartArea.top && y <= chart.chartArea.bottom;
+  }
+  let wheelTimer;
+  let wheelRange, wheelWindow;
+  function finishWheel() {
+    if (!wheelTimer) return;
+    clearTimeout(wheelTimer);
+    wheelTimer = 0;
+    if (wheelRange === historyHours && wheelWindow === zoomWindows.at(-1)) commit(preview);
+  }
+  let safariGesture;
+  canvas.addEventListener("wheel", event => {
+    // Desktop trackpads typically deliver pinches as Ctrl+wheel.
+    if (!event.ctrlKey) return;
+    event.preventDefault();
+    if (fingers.size || safariGesture || !event.deltaY) return;
+    if (!wheelTimer) {
+      wheelRange = historyHours;
+      wheelWindow = zoomWindows.at(-1);
+      preview = bounds();
+    }
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1;
+    const factor = Math.exp(Math.max(-2, Math.min(2, event.deltaY * unit / 200)));
+    preview = windowAt(preview, event.clientX, event.clientX, (preview.end - preview.start) * factor);
+    schedulePreview();
+    clearTimeout(wheelTimer);
+    wheelTimer = setTimeout(finishWheel, 160);
+  }, { passive: false });
+
+  // Safari also exposes a cumulative pinch scale through GestureEvent.
+  // Touchscreens that supplied pointer contacts already have a gesture owner.
+  canvas.addEventListener("gesturestart", event => {
+    event.preventDefault();
+    finishWheel();
+    if (!fingers.size) safariGesture = { view: bounds(), x: event.clientX };
+  }, { passive: false });
+  canvas.addEventListener("gesturechange", event => {
+    event.preventDefault();
+    if (!safariGesture || fingers.size || !(event.scale > 0)) return;
+    const { view, x } = safariGesture;
+    preview = windowAt(view, x, event.clientX, (view.end - view.start) / event.scale);
+    safariGesture.changed = true;
+    schedulePreview();
+  }, { passive: false });
+  canvas.addEventListener("gestureend", event => {
+    event.preventDefault();
+    if (safariGesture?.changed) commit(preview);
+    safariGesture = null;
+  }, { passive: false });
+  canvas.addEventListener("dblclick", event => {
+    if (!event.sourceCapabilities?.firesTouchEvents && inside(event)) stepZoom(event.clientX);
+  });
+  canvas.addEventListener("pointerdown", event => {
+    if (event.button !== 0 || fingers.size >= 2 || !inside(event)) return;
+    finishWheel();
+    safariGesture = null;
+    if (!fingers.size) {
+      initial = bounds();
+      preview = null;
+      moved = pinched = false;
+    } else {
+      pinched = true;
+      lastTap = null;
+    }
+    canvas.setPointerCapture(event.pointerId);
+    fingers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    base = { view: preview ?? initial, ...metrics() };
+  });
+  canvas.addEventListener("pointermove", event => {
+    if (!fingers.has(event.pointerId)) return;
+    fingers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    const position = metrics();
+    if (!moved && !pinched && Math.abs(position.x - base.x) < 4) return;
+    moved = true;
+    lastTap = null;
+    const ratio = base.distance && position.distance ? base.distance / position.distance : 1;
+    preview = windowAt(base.view, base.x, position.x, (base.view.end - base.view.start) * ratio);
+    schedulePreview();
+  });
+  canvas.addEventListener("pointerup", event => {
+    if (!fingers.delete(event.pointerId)) return;
+    if (fingers.size) {
+      base = { view: preview ?? initial, ...metrics() };
+    } else if (moved && preview) {
+      commit(preview);
+    } else if (!pinched && event.pointerType === "touch") {
+      const {clientX: x, clientY: y, timeStamp: time} = event;
+      if (lastTap && time - lastTap.time < 350 && Math.hypot(x - lastTap.x, y - lastTap.y) < 24) {
+        stepZoom(x);
+        lastTap = null;
+      } else lastTap = { x, y, time };
+    }
+  });
+  canvas.addEventListener("pointercancel", () => {
+    cancelAnimationFrame(frame);
+    frame = 0;
+    if (fingers.size) show(initial);
+    fingers.clear();
+    lastTap = null;
+  });
+}
+const chartDates = new Intl.DateTimeFormat(undefined, {
+  month: "short", day: "numeric", year: "numeric",
+});
+const chartDateHeading = {
+  id: "chartDateHeading",
+  afterUpdate(chart) {
+    const {min, max} = chart.scales.x;
+    const label = chart.canvas.closest(".chart-card").querySelector(".chart-date");
+    const text = chartDates.formatRange(min, max);
+    if (label.textContent !== text) label.textContent = text;
+  },
+};
 function createChart(canvasId, type, datasets) {
   const chart = new Chart(document.getElementById(canvasId), {
     type: "line",
@@ -478,9 +652,10 @@ function createChart(canvasId, type, datasets) {
       datasets: datasets,
     },
     options: chartOptions(type, datasets),
-    plugins: [desktopInspectorPlugin],
+    plugins: [desktopInspectorPlugin, chartDateHeading],
   });
   chart.$measurementType = type;
+  installHistoryGestures(chart);
   chart.$inspectionX = null;
   chart.$inspectionTime = null;
   return chart;
@@ -591,25 +766,64 @@ function renderHistory({ sensors, periodSeconds }) {
 }
 async function updateHistory() {
   const range = historyHours;
-  if (historyRequest?.range === range) return;
+  const zoom = zoomWindows.at(-1);
+  let query = `hours=${encodeURIComponent(range)}`;
+  let buffer;
+  if (zoom) {
+    const width = zoom.end - zoom.start;
+    const padding = Math.floor(width / 2);
+    const now = Date.now();
+    // Cache exactly one resolution. A pinch requesting finer detail always refetches.
+    buffer = { start: zoom.start - padding, end: Math.min(now, zoom.end + padding), width };
+    const cached = historyBuffer;
+    if (cached && cached.width === width && now - cached.loaded < 60000 &&
+        cached.start <= zoom.start && cached.end >= zoom.end) {
+      // The plotted datasets already include the margins. Only move the axes.
+      for (const plot of [temperatureChart, humidityChart]) {
+        if (plot.scales.x.min === zoom.start && plot.scales.x.max === zoom.end) continue;
+        plot.options.scales.x.min = zoom.start;
+        plot.options.scales.x.max = zoom.end;
+        plot.update("none");
+      }
+      updateWindowLabel(zoom);
+      const margin = width / 5;
+      if (zoom.start - cached.start >= margin &&
+          (cached.end - zoom.end >= margin || cached.end >= buffer.end)) {
+        historyRequest?.controller.abort();
+        historyRequest = null;
+        return;
+      }
+    }
+    query = new URLSearchParams({ start: buffer.start, end: buffer.end, visible: width }).toString();
+  }
+  if (historyRequest?.query === query) return;
   historyRequest?.controller.abort();
   const controller = new AbortController();
-  historyRequest = { range, controller };
+  historyRequest = { query, controller };
   try {
-    const response = await fetch(`/api/chart-history?hours=${encodeURIComponent(range)}`, {
+    const response = await fetch(`/api/chart-history?${query}`, {
       cache: "no-store",
       signal: controller.signal,
     });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const history = await response.json();
     if (controller.signal.aborted || historyHours !== range) return;
-    updateHistoryControls(history.spanHours);
+    if (!zoom) updateHistoryControls(history.spanHours);
     // A saved preset may exceed the coverage of a replaced archive.
     if (historyHours !== range) return updateHistory();
     renderHistory(history);
+    historyBuffer = buffer ? { ...buffer, loaded: Date.now() } : null;
+    updateWindowLabel(zoom);
   } catch (error) {
     if (!controller.signal.aborted) console.error("History update failed:", error);
   } finally {
     if (historyRequest?.controller === controller) historyRequest = null;
   }
+}
+function updateWindowLabel(zoom) {
+    document.getElementById("zoom-back").hidden = !zoom;
+    document.getElementById("zoom-label").textContent = zoom
+      ? new Date(zoom.start).toLocaleString([], {dateStyle: "medium", timeStyle: "short"}) +
+        " – " + new Date(zoom.end).toLocaleString([], {dateStyle: "medium", timeStyle: "short"})
+      : "Drag to pan · Double-click or pinch to zoom";
 }
